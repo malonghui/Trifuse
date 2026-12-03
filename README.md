@@ -11,7 +11,7 @@ National University of Defense Technology · Intelligent Game and Decision Lab, 
 
 \* Equal contribution
 
-[Installation](docs/INSTALL.md) · [Method](docs/METHOD.md) · [中文说明](docs/README_zh-CN.md) · [Citation](#citation)
+[Quick Start](#quick-start) · [Paper Results](#paper-results) · [Citation](#citation)
 
 </div>
 
@@ -25,23 +25,29 @@ Official inference implementation of **Trifuse**, a training-free framework that
 - **Consensus-SinglePeak fusion.** Cross-modal agreement and supported modality-specific peaks produce a sharper localization map.
 - **Coarse-to-fine grounding.** One crop-and-zoom refinement maps the final prediction back to the original screenshot.
 
-## Release scope
-
-This repository contains the Qwen2.5-VL-based Trifuse inference method and a single-image CLI. Benchmark runners, baseline implementations, experimental analysis scripts, datasets, model weights, and training code are not included. No repository license has been added yet.
-
 ## Quick start
 
-Create the Conda environment and install the package following [INSTALL.md](docs/INSTALL.md). Prepare an OmniParser icon detector and Florence caption checkpoint as described there, then run:
+### 1. Environment setup
+
+```bash
+conda env create -f environment.yml
+conda activate trifuse
+pip install -e .
+```
+
+### 2. CLI inference
+
+Prepare the OmniParser icon detector (`icon_detect/model.pt`), Florence-2 caption checkpoint (`icon_caption`), and `BAAI/bge-m3`, then run:
 
 ```bash
 python -m trifuse --image /path/to/screenshot.png --query "Click the search button" --icon-detector weights/icon_detect/model.pt --caption-model weights/icon_caption --output outputs/prediction.json --visualization outputs/prediction.png
 ```
 
-The default backbone is `Qwen/Qwen2.5-VL-3B-Instruct`. Use `--model Qwen/Qwen2.5-VL-7B-Instruct` or a local checkpoint path to select a different Qwen2.5-VL model. On Windows, replace the screenshot path with a quoted local path such as `"E:/screenshots/example.png"`.
+The default backbone is `Qwen/Qwen2.5-VL-3B-Instruct`. Use `--model Qwen/Qwen2.5-VL-7B-Instruct` or a local checkpoint path to select a different Qwen2.5-VL model.
 
-### Python API
+### 3. Python API
 
-Set `TRIFUSE_ICON_DETECTOR` and `FLORENCE_MODEL_PATH` before running:
+Set `TRIFUSE_ICON_DETECTOR`, `FLORENCE_MODEL_PATH`, and `BGE_MODEL_PATH` before running:
 
 ```python
 import torch
@@ -61,22 +67,14 @@ prediction = grounder.ground("/path/to/screenshot.png", "Click the search button
 print(prediction["point"])  # (x, y), pixels in the original screenshot
 ```
 
-`bbox` is `[x1, y1, x2, y2]` in original-image pixels. It describes the selected heatmap region, not a trained object-detection box. `score` is a normalized heatmap value, **not a calibrated probability**. See [output details](docs/METHOD.md#output).
+`bbox` is `[x1, y1, x2, y2]` in original-image pixels, and `point` is the predicted `(x, y)` click coordinate.
 
 ## Paper results
-
-Element accuracy (%) reported in the final manuscript; these are **paper results, not new measurements from this packaged release**.
 
 | Backbone | ScreenSpot | ScreenSpot-v2 | ScreenSpot-Pro |
 |---|---:|---:|---:|
 | Trifuse / Qwen2.5-VL-3B | 81.1 | 82.6 | 18.9 |
 | Trifuse / Qwen2.5-VL-7B | 86.2 | 86.9 | 29.7 |
-
-The paper also evaluates OSWorld-G and UI-Vision. This minimal release does not include benchmark evaluation scripts or GUI-Actor / GUI-AIMA integrations.
-
-**Updates (Nov 29):** Fixed boundary bugs introduced during the initial open-source code packaging—including excessive GPU memory consumption (OOM) on high-resolution images, FP16 non-finite (`NaN`/`Inf`) attention values, `(0,0)` origin-sink head selection, OCR binarization on dark UIs, and grid-to-pixel center offset—and aligned query token filtering, CS fusion gating, and two-stage refinement with the paper pipeline.
-
-**Reproduction Note:** In our paper experiments, we applied additional post-processing (e.g., caption noise filtering and semantic re-ranking) to the `Florence-2` icon captioner outputs; for better out-of-the-box results, we recommend replacing the default captioner and backbone with newer, stronger models via `trifuse/icon_models.py`.
 
 ## Repository structure
 
@@ -84,12 +82,11 @@ The paper also evaluates OSWorld-G and UI-Vision. This minimal release does not 
 trifuse/
   core.py              # Attention extraction, CS fusion, two-stage localization
   attention_utils.py   # Tensor conversion and patch-grid helpers
-  modal_heatmaps.py     # OCR and caption relevance projected to the patch grid
-  icon_models.py       # Icon detection and Florence caption inference
+  modal_heatmaps.py    # OCR and caption relevance projected to the patch grid
+  icon_models.py       # Icon detection, caption inference, and semantic reranking
   heatmap_utils.py     # Heatmap stabilization and connected components
   cli.py               # Single-image inference and visualization
 assets/framework.png   # Framework figure from the paper
-docs/                  # Installation, method, and Chinese documentation
 environment.yml        # Conda environment bootstrap
 requirements.txt       # Python dependencies
 ```

@@ -96,6 +96,44 @@ class Trifuse(nn.Module):
             if attn_mod is not None and hasattr(attn_mod, 'qkv') and hasattr(attn_mod, 'proj'):
                 attn_mod.forward = types.MethodType(_sdpa_vision_attn_forward, attn_mod)
 
+        try:
+            from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import apply_multimodal_rotary_pos_emb, repeat_kv
+            lm = getattr(getattr(self.model, 'model', None), 'language_model', getattr(self.model, 'model', None))
+            layers = getattr(lm, 'layers', None)
+            if layers:
+                L = len(layers)
+                l0, l1 = max(1, int(L * 0.25)), max(2, int(L * 0.82))
+                def _make_lm_attn(keep_attn):
+                    def _lm_attn_fwd(self_a, hidden_states, attention_mask=None, position_ids=None, past_key_value=None, output_attentions=False, use_cache=False, cache_position=None, position_embeddings=None):
+                        bsz, q_len, _ = hidden_states.size()
+                        q = self_a.q_proj(hidden_states).view(bsz, q_len, -1, self_a.head_dim).transpose(1, 2)
+                        k = self_a.k_proj(hidden_states).view(bsz, q_len, -1, self_a.head_dim).transpose(1, 2)
+                        v = self_a.v_proj(hidden_states).view(bsz, q_len, -1, self_a.head_dim).transpose(1, 2)
+                        cos, sin = position_embeddings
+                        q, k = apply_multimodal_rotary_pos_emb(q, k, cos, sin, self_a.rope_scaling['mrope_section'])
+                        k = repeat_kv(k, self_a.num_key_value_groups)
+                        v = repeat_kv(v, self_a.num_key_value_groups)
+                        attn_out = F.scaled_dot_product_attention(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True)
+                        attn_out = self_a.o_proj(attn_out.transpose(1, 2).contiguous().reshape(bsz, q_len, -1))
+                        if not (output_attentions and keep_attn):
+                            return attn_out, None, past_key_value
+                        tail = min(q_len, 96)
+                        scores = torch.matmul(q[:, :, -tail:, :], k.transpose(2, 3)) / (self_a.head_dim ** 0.5)
+                        iq = torch.arange(q_len - tail, q_len, device=scores.device).unsqueeze(1)
+                        ik = torch.arange(0, q_len, device=scores.device).unsqueeze(0)
+                        scores = scores.masked_fill((ik > iq).unsqueeze(0).unsqueeze(0), float('-inf'))
+                        probs = F.softmax(scores, dim=-1, dtype=torch.float32).to(q.dtype)
+                        full_p = torch.zeros((bsz, q.size(1), tail, q_len), dtype=probs.dtype, device=probs.device)
+                        full_p.copy_(probs)
+                        return attn_out, full_p, past_key_value
+                    return _lm_attn_fwd
+                for idx, lyr in enumerate(layers):
+                    sa = getattr(lyr, 'self_attn', None)
+                    if sa is not None:
+                        sa.forward = types.MethodType(_make_lm_attn(l0 <= idx < l1), sa)
+        except Exception:
+            pass
+
     def input_generate(self, image, question, system_prompt=''):
         from qwen_vl_utils import process_vision_info
         if not isinstance(image, list):
@@ -142,6 +180,14 @@ class Trifuse(nn.Module):
         gy2 = max(gy1 + 1, min(H_g, int(np.ceil(float(bbox[3]) * H_g / H_img)) + 1))
         patch = att_np[gy1:gy2, gx1:gx2]
         return float(patch.max()) if patch.size > 0 else 0.0
+
+    def _model_scale(self):
+        cfg = getattr(self.model, 'config', None)
+        name_or_path = str(getattr(cfg, '_name_or_path', getattr(cfg, 'name_or_path', ''))).lower()
+        if '7b' in name_or_path:
+            return '7b'
+        hidden_sz = getattr(cfg, 'hidden_size', None) or getattr(getattr(cfg, 'text_config', None), 'hidden_size', 2048)
+        return '7b' if int(hidden_sz or 2048) > 2560 else '3b'
 
     def prior_judgement(self, question, ocr_result, caption_result, image_size=None):
         """Evaluate high-confidence OCR/Caption priors with margin and attention support."""
@@ -304,13 +350,27 @@ class Trifuse(nn.Module):
             self.fused_heatmap = att_np
             self.modal_weights = np.array([1.0, 0.0, 0.0], dtype=np.float32)
             return att_np, self.modal_weights, attn_fused_shape
-        self.get_ocr_caption(image, question, attn_fused_shape, self.filtered_query_tokens)
+        is_stage2 = bool(fusion_kwargs.get('_is_stage2', False))
+        carried_cap = fusion_kwargs.get('_carried_cap_items', None)
+        carried_ocr = fusion_kwargs.get('_carried_ocr_items', None)
+        self.get_ocr_caption(
+            image,
+            question,
+            attn_fused_shape,
+            self.filtered_query_tokens,
+            orig_size=orig_sz,
+            enable_rerank=(not is_stage2),
+            carried_items=carried_cap,
+            carried_ocr_items=carried_ocr,
+            is_stage2=is_stage2,
+        )
+        cs_kwargs = {k: v for k, v in fusion_kwargs.items() if not str(k).startswith('_')}
         if fusion == 'cs':
             fused_heatmap, modal_weights = self.fuse_modal_heatmap_consensus(
                 att_fused,
                 self.ocr_heatmap,
                 self.caption_heatmap,
-                **fusion_kwargs,
+                **cs_kwargs,
             )
         elif fusion == 'average':
             fused_heatmap, modal_weights = self.fuse_modal_heatmap_average(
@@ -318,8 +378,22 @@ class Trifuse(nn.Module):
                 self.ocr_heatmap,
                 self.caption_heatmap,
             )
+        elif fusion == 'custom':
+            fused_heatmap, modal_weights = self.fuse_modal_heatmap_custom(
+                att_fused,
+                self.ocr_heatmap,
+                self.caption_heatmap,
+            )
+        elif fusion == 'ocr':
+            hm = _to_np(self.ocr_heatmap).astype(np.float32)
+            fused_heatmap = (hm - hm.min()) / (hm.max() - hm.min() + 1e-8) if hm.max() > hm.min() + 1e-8 else np.zeros_like(hm)
+            modal_weights = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        elif fusion == 'caption':
+            hm = _to_np(self.caption_heatmap).astype(np.float32)
+            fused_heatmap = (hm - hm.min()) / (hm.max() - hm.min() + 1e-8) if hm.max() > hm.min() + 1e-8 else np.zeros_like(hm)
+            modal_weights = np.array([0.0, 0.0, 1.0], dtype=np.float32)
         else:
-            raise ValueError('fusion must be one of: cs, average, attention')
+            raise ValueError('fusion must be one of: cs, average, custom, attention, ocr, caption')
         self.attention_heatmap = att_fused
         self.fused_heatmap = fused_heatmap
         self.modal_weights = modal_weights
@@ -465,7 +539,8 @@ class Trifuse(nn.Module):
                         A = A[0]
                     if A.dim() == 4:
                         A = A[0]
-                    heads = torch.nan_to_num(A[:, query_idx, pos:pos_end].float(), nan=0.0, posinf=0.0, neginf=0.0)
+                    q_row = (query_idx - A.size(-1) + A.size(-2)) if A.size(-2) < A.size(-1) else query_idx
+                    heads = torch.nan_to_num(A[:, q_row, pos:pos_end].float(), nan=0.0, posinf=0.0, neginf=0.0)
                     heads_np = _to_np(heads.view(heads.size(0), H, W)).astype(np.float32)
                     for head_idx in range(heads.size(0)):
                         vec = heads[head_idx]
@@ -502,7 +577,8 @@ class Trifuse(nn.Module):
                 A = A[0]
             token_maps = []
             for query_idx, token_weight in zip(query_indices, query_weights):
-                heads = torch.nan_to_num(A[:, query_idx, pos:pos_end].float(), nan=0.0, posinf=0.0, neginf=0.0)
+                q_row = (query_idx - A.size(-1) + A.size(-2)) if A.size(-2) < A.size(-1) else query_idx
+                heads = torch.nan_to_num(A[:, q_row, pos:pos_end].float(), nan=0.0, posinf=0.0, neginf=0.0)
                 head_maps = []
                 head_scores = []
                 for head_idx in range(heads.size(0)):
@@ -633,6 +709,20 @@ class Trifuse(nn.Module):
         fused_heatmap = (fused_heatmap - fused_heatmap.min()) / (fused_heatmap.max() - fused_heatmap.min() + 1e-08)
         return (fused_heatmap, modal_weights)
 
+    def fuse_modal_heatmap_custom(self, att_heatmap, ocr_heatmap, caption_heatmap, weights=(0.6, 0.2, 0.2)):
+        """Fixed-weight linear fusion baseline (0.6 Attention + 0.2 OCR + 0.2 Caption)."""
+        att_heatmap = _to_np(att_heatmap)
+        ocr_heatmap = _to_np(ocr_heatmap)
+        caption_heatmap = _to_np(caption_heatmap)
+        att_norm = (att_heatmap - att_heatmap.min()) / (att_heatmap.max() - att_heatmap.min() + 1e-08)
+        ocr_norm = (ocr_heatmap - ocr_heatmap.min()) / (ocr_heatmap.max() - ocr_heatmap.min() + 1e-08)
+        cap_norm = (caption_heatmap - caption_heatmap.min()) / (caption_heatmap.max() - caption_heatmap.min() + 1e-08)
+        modal_weights = np.asarray(weights, dtype=np.float32)
+        modal_weights = modal_weights / (modal_weights.sum() + 1e-08)
+        fused_heatmap = modal_weights[0] * att_norm + modal_weights[1] * ocr_norm + modal_weights[2] * cap_norm
+        fused_heatmap = (fused_heatmap - fused_heatmap.min()) / (fused_heatmap.max() - fused_heatmap.min() + 1e-08)
+        return (fused_heatmap, modal_weights)
+
     def _modality_reliability(self, hm_norm, scored_items, default_rel=0.5):
         if float(hm_norm.max()) <= 1e-6:
             return 0.0
@@ -686,8 +776,13 @@ class Trifuse(nn.Module):
         cap_top_sim = max((float(x.get('similarity_score', 0.0)) for x in cap_items), default=0.0)
         rel_ocr = self._modality_reliability(O, ocr_items, default_rel=0.45)
         rel_cap = self._modality_reliability(C, cap_items, default_rel=0.45)
-        if ocr_top_sim >= 0.65 and cap_top_sim < 0.65 and (ocr_top_sim - cap_top_sim) >= 0.06:
+        if cap_top_sim >= 0.95:
+            rel_ocr = 0.0
+            rel_cap = 1.0
+        elif ocr_top_sim >= 0.65 and cap_top_sim < 0.65 and (ocr_top_sim - cap_top_sim) >= 0.06:
             rel_cap = 0.0 if cap_top_sim < 0.58 else (rel_cap * 0.30)
+        elif cap_top_sim >= 0.85 and (cap_top_sim - ocr_top_sim) >= 0.04:
+            rel_ocr = 0.0 if ocr_top_sim < 0.90 else (rel_ocr * 0.15)
 
         O_eff = O * (0.35 + 0.65 * rel_ocr) if rel_ocr > 0.0 else np.zeros_like(O)
         C_eff = C * (0.35 + 0.65 * rel_cap) if rel_cap > 0.0 else np.zeros_like(C)
@@ -704,7 +799,10 @@ class Trifuse(nn.Module):
             stacked = np.stack([A, O_eff, C_eff], axis=0)
             sorted_stack = np.sort(stacked, axis=0)
             M_cons = 0.5 * (sorted_stack[1, :, :] + sorted_stack[2, :, :])
+        raw_cons_max = float(M_cons.max())
         M_cons = _normalize_map(M_cons)
+        if max(rel_ocr, rel_cap) >= 0.90 and raw_cons_max < 0.25:
+            M_cons = M_cons * (raw_cons_max / 0.25)
 
         def _detect_peaks_ratio(heatmap, threshold_ratio):
             max_val = float(heatmap.max())
@@ -759,7 +857,8 @@ class Trifuse(nn.Module):
                 S_p = sum_others / (v_s + eps)
                 # Keep high-confidence prior peaks (e.g. exact OCR/Caption match)
                 # even when other modalities are weak, while suppressing unsupported noise.
-                if S_p < support_min and mod_rel < 0.72:
+                eff_sup_min = max(support_min, 0.35) if (max(rel_ocr, rel_cap) >= 0.90 and mod_rel < 0.75) else support_min
+                if S_p < eff_sup_min and mod_rel < 0.72:
                     continue
                 conf_p = 1.0 / (1.0 + np.exp(-(alpha * S_p - beta)))
                 if conf_p < conf_min and mod_rel < 0.72:
@@ -860,6 +959,7 @@ class Trifuse(nn.Module):
         snap_rad = 0.70 * max(cell_w, cell_h)
         px, py = float(point[0]), float(point[1])
         best_box = None
+        best_sim = 0.0
         best_rank = -1e9
         items = getattr(self, 'caption_scored_result', None)
         if not isinstance(items, (list, tuple)):
@@ -875,30 +975,34 @@ class Trifuse(nn.Module):
             bx1, by1, bx2, by2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
             if (bx2 - bx1) > 0.25 * W_img or (by2 - by1) > 0.25 * H_img:
                 continue
+            eff_rad = (1.60 * max(cell_w, cell_h)) if sim >= 0.85 else snap_rad
             dx = max(0.0, bx1 - px, px - bx2)
             dy = max(0.0, by1 - py, py - by2)
             dist = float(np.hypot(dx, dy))
-            if dist > snap_rad:
+            if dist > eff_rad:
                 continue
             att_sup = self._bbox_attention_support(b, image_size)
-            if att_sup < 0.20:
+            if att_sup < 0.20 and sim < 0.85:
                 continue
-            rank = rel + 0.15 * att_sup - 0.20 * (dist / max(snap_rad, 1.0))
+            rank = rel + 0.15 * att_sup - 0.20 * (dist / max(eff_rad, 1.0))
             if rank > best_rank:
                 best_rank = rank
+                best_sim = sim
                 best_box = [int(round(bx1)), int(round(by1)), int(round(bx2)), int(round(by2))]
         if best_box is None:
             return point, None
         bx1, by1, bx2, by2 = best_box
         bcx = 0.5 * (bx1 + bx2)
         bcy = 0.5 * (by1 + by2)
-        nx = int(np.clip(round(0.70 * bcx + 0.30 * px), 0, W_img - 1))
-        ny = int(np.clip(round(0.70 * bcy + 0.30 * py), 0, H_img - 1))
+        w_box = 1.0 if best_sim >= 0.85 else 0.70
+        nx = int(np.clip(round(w_box * bcx + (1.0 - w_box) * px), 0, W_img - 1))
+        ny = int(np.clip(round(w_box * bcy + (1.0 - w_box) * py), 0, H_img - 1))
         return (nx, ny), best_box
 
     def two_stage_localize(self, image, question, coarse_heatmap, image_size, fusion='cs', use_token_filter=True, token_tau_v=0.5, use_layer_filter=False, use_head_filter=True, fusion_kwargs=None, crop_pad_ratio=0.15):
         source_image = Image.open(image).convert('RGB') if isinstance(image, str) else image.convert('RGB')
-        stage1_prior = dict(getattr(self, 'prior_result', {'result': False}))
+        stage1_cap_items = [dict(it) for it in (getattr(self, 'caption_scored_result', None) or [])]
+        stage1_ocr_items = [dict(it) for it in (getattr(self, 'ocr_scored_result', None) or [])]
         coarse = self.localize_from_heatmap(coarse_heatmap, image_size=image_size, mode='heatmap')
         coarse_point = coarse.get('point')
         if coarse_point is None:
@@ -923,6 +1027,45 @@ class Trifuse(nn.Module):
             refined_input = crop.resize((tw, th), Image.Resampling.LANCZOS)
         else:
             refined_input = crop.resize(image_size, Image.Resampling.LANCZOS)
+        rw, rh = refined_input.size
+        carried_s2 = []
+        for it in stage1_cap_items:
+            b = it.get('bbox')
+            if not b or len(b) != 4:
+                continue
+            bcx_1 = 0.5 * (b[0] + b[2])
+            bcy_1 = 0.5 * (b[1] + b[3])
+            if x1 <= bcx_1 <= x2 and y1 <= bcy_1 <= y2:
+                cb = [
+                    max(0, int(round((b[0] - x1) * rw / max(1, crop.size[0])))),
+                    max(0, int(round((b[1] - y1) * rh / max(1, crop.size[1])))),
+                    min(rw, int(round((b[2] - x1) * rw / max(1, crop.size[0])))),
+                    min(rh, int(round((b[3] - y1) * rh / max(1, crop.size[1])))),
+                ]
+                c_copy = dict(it)
+                c_copy['bbox'] = cb
+                carried_s2.append(c_copy)
+        carried_ocr_s2 = []
+        for it in stage1_ocr_items:
+            b = it.get('bbox')
+            if not b or len(b) != 4:
+                continue
+            bcx_1 = 0.5 * (b[0] + b[2])
+            bcy_1 = 0.5 * (b[1] + b[3])
+            if x1 <= bcx_1 <= x2 and y1 <= bcy_1 <= y2:
+                cb = [
+                    max(0, int(round((b[0] - x1) * rw / max(1, crop.size[0])))),
+                    max(0, int(round((b[1] - y1) * rh / max(1, crop.size[1])))),
+                    min(rw, int(round((b[2] - x1) * rw / max(1, crop.size[0])))),
+                    min(rh, int(round((b[3] - y1) * rh / max(1, crop.size[1])))),
+                ]
+                o_copy = dict(it)
+                o_copy['bbox'] = cb
+                carried_ocr_s2.append(o_copy)
+        s2_kwargs = dict(fusion_kwargs or {})
+        s2_kwargs['_is_stage2'] = True
+        s2_kwargs['_carried_cap_items'] = carried_s2
+        s2_kwargs['_carried_ocr_items'] = carried_ocr_s2
         fine_heatmap, fine_weights, _ = self._run_fusion_stage(
             image=refined_input,
             question=question,
@@ -931,7 +1074,7 @@ class Trifuse(nn.Module):
             token_tau_v=token_tau_v,
             use_layer_filter=use_layer_filter,
             use_head_filter=use_head_filter,
-            fusion_kwargs=fusion_kwargs,
+            fusion_kwargs=s2_kwargs,
         )
 
         # Blend Stage-1 coarse spatial prior and local trust-region kernel into Stage-2
@@ -985,35 +1128,14 @@ class Trifuse(nn.Module):
         if fine_point is not None:
             fine['point'] = (int(round(fine_point[0] * sx + x1)), int(round(fine_point[1] * sy + y1)))
 
-        # Guard against large Stage-2 drift unless Stage-2 found a strong lexical/semantic prior
-        stage2_prior = dict(getattr(self, 'prior_result', {'result': False}))
+        # Guard against excessive local-crop drift relative to Stage-1 coarse center
         if fine.get('point') is not None:
             fx, fy = fine['point']
             drift = float(np.hypot(float(fx - cx), float(fy - cy)))
-            max_allow_drift = 0.14 * float(max(W, H))
-            s2_pt = stage2_prior.get('point')
-            s2_near = (
-                s2_pt is not None
-                and float(np.hypot(float(s2_pt[0] * sx + x1 - cx), float(s2_pt[1] * sy + y1 - cy))) <= 0.16 * float(max(W, H))
-            )
-            s2_strong_prior = bool(stage2_prior.get('result')) and float(stage2_prior.get('score', 0.0)) >= 0.82 and s2_near
-            if drift > max_allow_drift and not s2_strong_prior:
+            if drift > 0.14 * float(max(W, H)):
                 fine['point'] = (int(round(0.75 * cx + 0.25 * fx)), int(round(0.75 * cy + 0.25 * fy)))
                 if coarse.get('bbox') is not None:
                     fine['bbox'] = list(coarse['bbox'])
-
-        # If Stage-1 had an unambiguous high-confidence OCR/Caption prior consistent with
-        # the coarse region, prevent Stage-2 local zoom from drifting outside that target box.
-        if stage1_prior.get('result') and float(stage1_prior.get('score', 0.0)) >= 0.80 and float(stage1_prior.get('margin', 0.0)) >= 0.10:
-            pb = stage1_prior.get('bbox')
-            pp = stage1_prior.get('point')
-            if pb and pp and len(pb) == 4 and fine.get('point') is not None:
-                fx, fy = fine['point']
-                in_prior = (pb[0] <= fx <= pb[2]) and (pb[1] <= fy <= pb[3])
-                coarse_dist = np.hypot(float(pp[0] - coarse_point[0]), float(pp[1] - coarse_point[1]))
-                if (not in_prior) and coarse_dist <= 0.25 * max(W, H):
-                    fine['point'] = (int(pp[0]), int(pp[1]))
-                    fine['bbox'] = [int(v) for v in pb]
         fine['source'] = 'two_stage_fused_heatmap'
         fine['coarse_bbox'] = coarse.get('bbox')
         fine['coarse_point'] = coarse_point
@@ -1021,9 +1143,34 @@ class Trifuse(nn.Module):
         fine['crop_resized_size'] = [int(refined_input.size[0]), int(refined_input.size[1])]
         fine['stage2_modal_weights'] = np.asarray(fine_weights).tolist()
         return fine
-    def get_ocr_caption(self, image, question, attn_fused_shape, filtered_query_tokens=None, g_bbox=None):
+    def get_ocr_caption(self, image, question, attn_fused_shape, filtered_query_tokens=None, g_bbox=None, orig_size=None, enable_rerank=True, carried_items=None, carried_ocr_items=None, is_stage2=False):
+        if is_stage2:
+            from .modal_heatmaps import _project_regions_to_grid
+            w_st, h_st = image.size if isinstance(image, Image.Image) else (orig_size or (1000, 1000))
+            sx_c = (float(w_st) / float(max(1, orig_size[0]))) if orig_size else 1.0
+            sy_c = (float(h_st) / float(max(1, orig_size[1]))) if orig_size else 1.0
+            def _scale_items(items_in):
+                out = []
+                for it in (items_in or []):
+                    ic = dict(it)
+                    b = ic.get('bbox')
+                    if b and len(b) == 4 and (abs(sx_c - 1.0) > 1e-4 or abs(sy_c - 1.0) > 1e-4):
+                        ic['bbox'] = [int(round(b[0]*sx_c)), int(round(b[1]*sy_c)), int(round(b[2]*sx_c)), int(round(b[3]*sy_c))]
+                    out.append(ic)
+                return out
+            s2_ocr = _scale_items(carried_ocr_items)
+            s2_cap = _scale_items(carried_items)
+            if any(float(x.get('similarity_score', 0.0)) >= 0.85 for x in s2_cap):
+                s2_ocr = []
+            self.ocr_scored_result = s2_ocr
+            self.ocr_heatmap = _project_regions_to_grid(w_st, h_st, attn_fused_shape, s2_ocr, is_caption=False) if s2_ocr else np.zeros((int(attn_fused_shape[0]), int(attn_fused_shape[1])), dtype=np.float32)
+            self.ocr_meta = {'peak': float(self.ocr_heatmap.max())}
+            self.caption_scored_result = s2_cap
+            self.caption_heatmap = _project_regions_to_grid(w_st, h_st, attn_fused_shape, s2_cap, is_caption=True) if s2_cap else np.zeros((int(attn_fused_shape[0]), int(attn_fused_shape[1])), dtype=np.float32)
+            self.caption_meta = {'peak': float(self.caption_heatmap.max())}
+            return
         self.ocr_heatmap, self.ocr_scored_result, self.ocr_meta = ocr_heatmap(
-            get_ocr_engine(),
+            get_ocr_engine,
             image,
             question,
             filtered_query_tokens,
@@ -1036,6 +1183,11 @@ class Trifuse(nn.Module):
             filtered_query_tokens,
             attn_fused_shape,
             return_meta=True,
+            ocr_results=self.ocr_scored_result,
+            model_scale=self._model_scale(),
+            orig_size=orig_size,
+            enable_rerank=enable_rerank,
+            carried_items=carried_items,
         )
 
     _QUERY_STOPWORDS = {

@@ -452,9 +452,32 @@ def ocr_heatmap(
 ):
     img = _load_image(image)
     width, height = img.size
-    ocr_input = np.asarray(img)
-    result = list(ocr.predict(ocr_input)) if hasattr(ocr, 'predict') else ocr.ocr(ocr_input, cls=False)
-    texts, boxes, confidences = _parse_paddle_result(result)
+    cache_dir = os.environ.get("TRIFUSE_CACHE_DIR")
+    cache_file = None
+    if cache_dir:
+        import hashlib, pickle
+        h = hashlib.md5(img.tobytes()).hexdigest()
+        cpath = Path(cache_dir) / f"ocr_{width}x{height}_{h}.pkl"
+        if cpath.is_file():
+            try:
+                texts, boxes, confidences = pickle.loads(cpath.read_bytes())
+                cache_file = "loaded"
+            except Exception:
+                cache_file = cpath
+        else:
+            cache_file = cpath
+    if cache_file != "loaded":
+        if callable(ocr) and not hasattr(ocr, 'predict') and not hasattr(ocr, 'ocr'):
+            ocr = ocr()
+        ocr_input = np.asarray(img)
+        result = list(ocr.predict(ocr_input)) if hasattr(ocr, 'predict') else ocr.ocr(ocr_input, cls=False)
+        texts, boxes, confidences = _parse_paddle_result(result)
+        if cache_file is not None:
+            try:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                cache_file.write_bytes(pickle.dumps((texts, boxes, confidences)))
+            except Exception:
+                pass
     sims = _semantic_scores(question, texts, filtered_query_tokens, is_caption=False)
 
     scored_results = []
@@ -495,13 +518,26 @@ def _get_caption_predictions(
     caption_model_path: Optional[str],
     min_area: int,
 ) -> Tuple[List[Tuple[int, int, int, int]], List[float], List[str]]:
+    cache_dir = os.environ.get("TRIFUSE_CACHE_DIR")
+    cache_file = None
+    if cache_dir:
+        import hashlib, pickle
+        w, h_img = image.size
+        digest = hashlib.md5(image.tobytes()).hexdigest()
+        cpath = Path(cache_dir) / f"cap_{w}x{h_img}_{min_area}_{digest}.pkl"
+        if cpath.is_file():
+            try:
+                return pickle.loads(cpath.read_bytes())
+            except Exception:
+                cache_file = cpath
+        else:
+            cache_file = cpath
     from .icon_models import (
         _batch_generate_captions,
         _crop_images_by_bboxes,
         _detect_boxes_yolo,
         get_caption_model_processor,
     )
-
     device = "cuda" if torch.cuda.is_available() else "cpu"
     img_array = np.array(image)
     bbox_list, conf_list = _detect_boxes_yolo(image, yolo_model_path, min_area=min_area)
@@ -513,6 +549,12 @@ def _get_caption_predictions(
     if not crops:
         return [], [], []
     captions = _batch_generate_captions(crops, caption_model, processor, device, caption_model_name)
+    if cache_file is not None:
+        try:
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            cache_file.write_bytes(pickle.dumps((bbox_list, conf_list, captions)))
+        except Exception:
+            pass
     return bbox_list, conf_list, captions
 
 
@@ -529,33 +571,82 @@ def caption_heatmap(
     min_similarity: float = 0.52,
     min_relevance: float = 0.15,
     top_k: Optional[int] = 8,
+    ocr_results: Optional[Sequence[Dict]] = None,
+    model_scale: str = "3b",
+    orig_size: Optional[Tuple[int, int]] = None,
+    enable_rerank: bool = True,
+    carried_items: Optional[Sequence[Dict]] = None,
 ):
+    from .icon_models import clean_and_filter_caption, rerank_icon_candidates
+
     img = _load_image(image)
     width, height = img.size
-    boxes, confidences, captions = _get_caption_predictions(
-        img,
-        yolo_model_path,
-        caption_model_name,
-        caption_model_path,
-        min_area,
-    )
-    if not boxes:
-        heatmap = np.zeros((int(grid_shape[0]), int(grid_shape[1])), dtype=np.float32)
-        empty = []
-        return (heatmap, empty, None) if return_meta else (heatmap, empty)
-    sims = _semantic_scores(question, captions, filtered_query_tokens, is_caption=True)
+    if (not enable_rerank) and carried_items and any(float(x.get("similarity_score", 0.0)) >= 0.85 for x in carried_items):
+        boxes, confidences, captions = [], [], []
+    else:
+        boxes, confidences, captions = _get_caption_predictions(
+            img,
+            yolo_model_path,
+            caption_model_name,
+            caption_model_path,
+            min_area,
+        )
+    cleaned_caps = []
+    noise_weights = []
+    for cap in captions:
+        c_txt, n_w = clean_and_filter_caption(cap)
+        cleaned_caps.append(c_txt if c_txt else cap)
+        noise_weights.append(n_w)
+
+    sims = _semantic_scores(question, cleaned_caps, filtered_query_tokens, is_caption=True) if boxes else []
 
     scored_results = []
-    for bbox, caption, conf, sim in zip(boxes, captions, confidences, sims):
+    for bbox, caption, conf, sim, n_w in zip(boxes, cleaned_caps, confidences, sims, noise_weights):
+        adj_sim = float(sim) * float(n_w)
         conf_factor = 0.75 + 0.25 * min(1.0, float(conf) / 0.50)
-        rel = max(float(sim), 0.0) * conf_factor
+        rel = max(adj_sim, 0.0) * conf_factor
         scored_results.append({
             "bbox": [int(v) for v in bbox],
             "caption": caption,
             "confidence": float(conf),
-            "similarity_score": float(sim),
+            "similarity_score": adj_sim,
             "relevance_score": rel,
         })
+
+    if enable_rerank:
+        rerank_icon_candidates(
+            img,
+            question,
+            scored_results,
+            ocr_items=ocr_results,
+            model_scale=model_scale,
+            orig_size=orig_size,
+        )
+    elif carried_items:
+        has_strong_carry = any(float(x.get("similarity_score", 0.0)) >= 0.85 for x in carried_items)
+        if has_strong_carry:
+            for it in scored_results:
+                it["similarity_score"] = float(it.get("similarity_score", 0.0)) * 0.35
+                it["relevance_score"] = float(it.get("relevance_score", 0.0)) * 0.35
+        sx_c = (float(width) / float(max(1, orig_size[0]))) if orig_size else 1.0
+        sy_c = (float(height) / float(max(1, orig_size[1]))) if orig_size else 1.0
+        for c_it in reversed(list(carried_items)):
+            item_copy = dict(c_it)
+            b_c = item_copy.get("bbox")
+            if b_c and len(b_c) == 4 and (abs(sx_c - 1.0) > 1e-4 or abs(sy_c - 1.0) > 1e-4):
+                item_copy["bbox"] = [
+                    int(round(b_c[0] * sx_c)),
+                    int(round(b_c[1] * sy_c)),
+                    int(round(b_c[2] * sx_c)),
+                    int(round(b_c[3] * sy_c)),
+                ]
+            scored_results.insert(0, item_copy)
+
+    if not scored_results:
+        heatmap = np.zeros((int(grid_shape[0]), int(grid_shape[1])), dtype=np.float32)
+        empty = []
+        return (heatmap, empty, None) if return_meta else (heatmap, empty)
+
     kept_results = _filter_scored_results(scored_results, min_similarity, min_relevance, top_k)
     heatmap = _project_regions_to_grid(width, height, grid_shape, kept_results, is_caption=True)
     if not return_meta:
